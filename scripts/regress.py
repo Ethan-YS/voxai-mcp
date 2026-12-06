@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""voxai-mcp 2.2 回归:临时数据目录 + 假会议,逐个工具验。用法: python3 scripts/regress.py .build/debug/voxai-mcp"""
+"""voxai-mcp 2.3 回归:临时数据目录 + 假会议,逐个工具验。用法: python3 scripts/regress.py .build/debug/voxai-mcp"""
 import json, os, subprocess, sys, tempfile, threading, time, uuid
 
 BIN = sys.argv[1]
@@ -92,15 +92,16 @@ def check(cond, label, detail=""):
 init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                           "clientInfo": {"name": "test", "version": "0"}})
 notify("notifications/initialized")
-check(init["result"]["serverInfo"]["version"] == "2.2.0", "serverInfo version 2.2.0", init["result"]["serverInfo"])
+check(init["result"]["serverInfo"]["version"] == "2.3.0", "serverInfo version 2.3.0", init["result"]["serverInfo"])
 instr = init["result"].get("instructions", "")
 check("wait_live_transcript" in instr and "set_meeting_summary" in instr and "search_meetings" in instr,
       "instructions mention new tools")
 check("com.ethanys.voxai" in instr and "VoxSage" not in instr, "instructions use store container path, no VoxSage")
 check("`partial`" in instr and "quote only finalized segments" in instr, "instructions explain partial")
 tools = [t["name"] for t in rpc("tools/list")["result"]["tools"]]
-check(len(tools) == 17 and {"wait_live_transcript", "set_meeting_summary", "search_meetings"} <= set(tools),
-      f"17 tools ({len(tools)})", tools)
+check(len(tools) == 18 and {"wait_live_transcript", "set_meeting_summary", "search_meetings", "leave_dialog"} <= set(tools),
+      f"18 tools ({len(tools)})", tools)
+check("leave_dialog()" in instr, "instructions tell the AI to call leave_dialog when it stops")
 
 # list_meetings
 lm = call("list_meetings")
@@ -373,6 +374,22 @@ with open(os.path.join(tmp, "dialog_input.json"), "w") as f:
     json.dump({"segments": [{"timestamp": dts, "text": "你好"}]}, f)
 di = call("get_dialog_input", after_index=0)
 check(di["segments"][0]["time"] == datetime.fromtimestamp(dts, tzinfo).strftime("%H:%M:%S"), "dialog input time in display zone", di)
+# 离开语音对话(2.3):心跳文件写成 leftAt、去掉 lastPollAt(旧版 App 只认 lastPollAt → 立刻显示未连接);再拉取即回来
+DL = os.path.join(tmp, "dialog_listener.json")
+with open(DL, "w") as f:
+    json.dump({"name": "Claude", "lastPollAt": time.time()}, f)
+r = call("leave_dialog")
+dl = json.load(open(DL))
+check(isinstance(r, str) and r.startswith("Left the voice dialog"), "leave_dialog answers", r)
+check(dl.get("name") == "Claude" and "lastPollAt" not in dl and abs(dl.get("leftAt", 0) - time.time()) < 5,
+      "leave_dialog: leftAt written, lastPollAt dropped, name kept", dl)
+call("get_dialog_input", after_index=1)
+dl = json.load(open(DL))
+check("leftAt" not in dl and abs(dl.get("lastPollAt", 0) - time.time()) < 5 and dl.get("name") == "Claude",
+      "get_dialog_input after leave rejoins (lastPollAt back, leftAt gone)", dl)
+os.unlink(DL)
+call("leave_dialog")
+check(json.load(open(DL)).get("name") == "AI", "leave_dialog without a heartbeat file: name defaults to AI")
 # 非法时区名:回退本机时区,不报错
 set_tz("Mars/Olympus_Mons")
 g = call("get_meeting", meeting_id=m_old["id"], include_transcript=False)

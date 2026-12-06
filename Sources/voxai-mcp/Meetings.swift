@@ -422,6 +422,20 @@ enum Meetings {
         return ["segments": Array(out), "nextIndex": segs.count, "total": segs.count]
     }
 
+    /// 离开语音对话(2.3):心跳文件写成 leftAt、去掉 lastPollAt。App 立刻显示未连接(旧版 App 也是:
+    /// 它只认 30 秒内的 lastPollAt);VoxAI 2.4 起本场对话里见过 AI 在场,离开满 20 秒没回来就暂停麦克风。
+    /// 只有这一个动作算「离开」:心跳过期(掉线、AI 在忙别的)不算——与直发版 v0.16.3 同口径。
+    /// 再调一次 get_dialog_input 即回来(那次拉取把文件写回 lastPollAt)
+    static func leaveDialog() -> String {
+        let listener = JSONFile.readDict(Paths.dialogListener)
+        let name = (listener["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "AI"
+        JSONFile.write(["name": name, "leftAt": Date().timeIntervalSince1970] as [String: Any],
+                       to: Paths.dialogListener)
+        return "Left the voice dialog. If you do not come back within ~20 seconds, the app "
+            + "pauses the microphone; the user resumes it from the overlay. "
+            + "Call get_dialog_input() to rejoin."
+    }
+
     static func postDialogReply(text: String) -> String {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty { return "Empty reply, not posted" }

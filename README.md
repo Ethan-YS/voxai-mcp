@@ -23,7 +23,7 @@ Then register it with your AI client as a stdio MCP server pointing at `~/.local
 
 The VoxAI app is distributed through the Mac App Store, and sandboxed App Store apps can't ship a helper that an external process (your AI client) is allowed to launch — a bundled executable must carry a sandbox entitlement, and one that inherits it can only be sub-launched by its parent app. Compliant means unlaunchable; launchable means non-compliant. So the server lives here instead, outside the store, signed and notarized under the same Developer ID.
 
-## Tools (17)
+## Tools (18)
 
 **Listening**
 | | |
@@ -45,7 +45,7 @@ The VoxAI app is distributed through the Mac App Store, and sandboxed App Store 
 **Speaking**
 | | |
 |---|---|
-| `speak` / `stop_speaking` | talk through the user's Mac |
+| `speak` / `stop_speaking` | talk through the user's Mac; with the Qwen voice component 1.2+, a long reply starts speaking after its first sentence is ready |
 | `list_voices` | what's available (system voices, or Qwen if installed) |
 | `install_voice_component` | install the higher-quality voice component on request |
 | `update_voice_config` | engine / voice / rate |
@@ -54,6 +54,7 @@ The VoxAI app is distributed through the Mac App Store, and sandboxed App Store 
 | | |
 |---|---|
 | `get_dialog_input` / `post_dialog_reply` | the floating dialog panel: hear the user, reply in a bubble |
+| `leave_dialog` | leave the voice chat; the app pauses the microphone if you don't come back within ~20 s (VoxAI 2.4+) |
 
 ## Requirements
 
@@ -71,7 +72,7 @@ swift build -c release
 ## Running it on Linux (and why you probably shouldn't)
 
 The server builds and runs on Linux, and it will complete the MCP handshake and
-report all 14 tools. It cannot do anything useful there: every tool reads or
+report all 18 tools. It cannot do anything useful there: every tool reads or
 writes IPC files inside the VoxAI macOS app's sandbox container, and that app
 only exists on macOS. On a non-macOS host each tool call answers with a plain
 message saying exactly that, rather than silently returning empty data.

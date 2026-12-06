@@ -85,16 +85,43 @@ actor SpeechEngine {
         playProc = nil
     }
 
-    // 启动外部播放命令（say / afplay），不等待结束；换代打断由 stop() 负责
-    private func launch(_ path: String, _ args: [String]) {
+    // 回归脚本用(2.3):VOXAI_MCP_AUDIO_HOOK 指向一个可执行文件时,出声命令改成
+    // `<hook> <原命令> <参数…>`——hook 记下开播时刻、按音频时长空等,不出声。正式使用不设
+    private static let audioHook: String? = {
+        guard let h = ProcessInfo.processInfo.environment["VOXAI_MCP_AUDIO_HOOK"], !h.isEmpty,
+              FileManager.default.isExecutableFile(atPath: h) else { return nil }
+        return h
+    }()
+
+    // 启动外部播放命令（say / afplay），不等待结束；换代打断由 stop() 负责。
+    // onExit:进程退出时回调(启动失败时立即回调)。**不用 waitUntilExit**:它在后台线程上靠轮询
+    // 当前线程的 run loop 等,实测会晚几秒到几十秒才返回(2.3 按句播放时一个 9 秒的音频等了 27 秒),
+    // terminationHandler 由系统在进程退出时直接调用
+    @discardableResult
+    private func launch(_ path: String, _ args: [String],
+                        onExit: (@Sendable () -> Void)? = nil) -> Process? {
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = args
-        if (try? p.run()) != nil { playProc = p }
+        if let hook = Self.audioHook {
+            p.executableURL = URL(fileURLWithPath: hook)
+            p.arguments = [path] + args
+        } else {
+            p.executableURL = URL(fileURLWithPath: path)
+            p.arguments = args
+        }
+        p.standardOutput = FileHandle.nullDevice   // stdout 是 JSON-RPC 信道,播放命令不许往里写
+        if let onExit { p.terminationHandler = { _ in onExit() } }   // 先挂再起,不漏掉很快就退出的进程
+        guard (try? p.run()) != nil else {
+            onExit?()
+            return nil
+        }
+        playProc = p
+        return p
     }
 
     // macOS 内建 say——离线、零依赖。系统引擎主路径 + Azure 失败兜底
-    private func speakSay(_ text: String, speed: Double, chinese: Bool, voice: String? = nil) {
+    @discardableResult
+    private func speakSay(_ text: String, speed: Double, chinese: Bool, voice: String? = nil,
+                          onExit: (@Sendable () -> Void)? = nil) -> Process? {
         let rate = String(Int(175 * min(2.0, max(0.5, speed))))
         var args = ["-r", rate]
         if let voice, voice != "default" {
@@ -103,7 +130,7 @@ actor SpeechEngine {
             args += ["-v", "Tingting"]
         }
         args.append(text)
-        launch("/usr/bin/say", args)
+        return launch("/usr/bin/say", args, onExit: onExit)
     }
 
     // ── 中文 TTS · Azure 官方（用户自带 Key，BYOK）────────
@@ -143,13 +170,9 @@ actor SpeechEngine {
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("voxai-tts-\(UUID().uuidString).mp3")
             try data.write(to: tmp)
-            launch("/usr/bin/afplay", [tmp.path])
             // afplay 结束后清理临时文件（不阻塞当前调用）
-            let proc = playProc
-            Task.detached {
-                proc?.waitUntilExit()
-                try? FileManager.default.removeItem(at: tmp)
-            }
+            launch("/usr/bin/afplay", [tmp.path],
+                   onExit: { try? FileManager.default.removeItem(at: tmp) })
         } catch {
             guard myGen == generation else { return }
             speakSay(text, speed: speed, chinese: true)
@@ -160,24 +183,153 @@ actor SpeechEngine {
     // 组件的 CLI 契约与直发版一致：--text/--voice/--speed/--out。
     // 模型走 HF_HOME 缓存（首次约 2GB）；国内 HF 直连不稳，config 的
     // hf_endpoint 可覆盖成镜像（直发版下载器同款兜底）。
+    //
+    // 2.3 起：组件 ≥1.2.0（有常驻模式 --serve）且模型已就位时，回话按句合成、第一句好了就开口，
+    // 后面边播边合成（直发版 v0.16.2 同款；常驻进程全机只养一份，见 TTSServe）。
+    // 组件 1.1.0 及更早、模型还在下、常驻起不来或请不到时，照旧整段一次性合成。
     private func speakLocalQwen(_ text: String, speed: Double, voice: String) async {
         guard let bin = VoiceComponent.resolvedBinary() else {
             speakSay(text, speed: speed, chinese: true)   // 组件没装 → 有声可出优先
             return
         }
+        let gen = generation
+        if let parts = Self.componentParts(text, bin: bin),
+           await speakQwenStreamed(parts, speed: speed, voice: voice, bin: bin) {
+            return
+        }
+        // 常驻用不上 → 整段一次性。代号沿用进来时的:试常驻期间已被新的 speak / stop 换代,就别再念
+        guard gen == generation else { return }
+        await speakQwenOnce(text, speed: speed, voice: voice, bin: bin)
+    }
+
+    /// 组件找模型的环境:HF_HOME 指向容器内缓存,镜像端点跟随 config 的 hf_endpoint
+    static func componentEnv() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["HF_HOME"] = VoiceComponent.hfCacheDir.path
+        if let ep = loadConfig()["hf_endpoint"] as? String, !ep.isEmpty {
+            env["HF_ENDPOINT"] = ep
+        }
+        return env
+    }
+
+    /// 按句切分;组件不能常驻合成(或模型还在下)→ nil,照旧整段
+    private static func componentParts(_ text: String, bin: String) -> [String]? {
+        // 模型还在后台下载:常驻进程会卡在装模型上,走老路(一次性 + 120 秒闸 → 系统声)
+        guard VoiceComponent.modelReady else { return nil }
+        let serves = VoiceComponent.serves(binary: bin)
+        if serves == false || (serves == nil && TTSServe.shared.serveOK == false) { return nil }
+        let parts = TTSSplit.splitSentences(text, fast: TTSServe.shared.rtf < 0.9)
+        return parts.isEmpty ? nil : parts
+    }
+
+    /// 播放队列的一项:wav = 合成好的一句;nil = 常驻合成中途失败,剩下的用系统声念完
+    private struct QueuedPart: Sendable {
+        let wav: String?
+        let text: String
+    }
+
+    private func isCurrent(_ gen: Int) -> Bool { gen == generation }
+
+    /// 常驻合成按句出声。返回时第一句已开播(speak 回「Playing」与改前同义);
+    /// false = 常驻通道这次用不上,调用方照旧整段一次性合成
+    private func speakQwenStreamed(_ parts: [String], speed: Double, voice: String,
+                                   bin: String) async -> Bool {
+        let gen = generation
+        let serve = TTSServe.shared
+        let env = Self.componentEnv()
+        serve.begin(parts.count)
+        guard let first = await serve.synth(bin: bin, env: env, text: parts[0],
+                                            voice: voice, speed: speed) else {
+            serve.done(parts.count)
+            return false
+        }
+        serve.done(1)
+        guard gen == generation else {               // 合成第一句期间被打断:什么都不放
+            try? FileManager.default.removeItem(atPath: first.wav)
+            serve.done(parts.count - 1)
+            return true
+        }
+        let rest = Array(parts.dropFirst())
+        let (stream, cont) = AsyncStream.makeStream(of: QueuedPart.self)
+        cont.yield(QueuedPart(wav: first.wav, text: parts[0]))
+        // 合成工人:播放这一句时合成下一句;换代(stop / 新的 speak)后不再合成
+        Task.detached { [self] in
+            var i = 0
+            while i < rest.count {
+                guard await self.isCurrent(gen) else { break }
+                let s = await serve.synth(bin: bin, env: env, text: rest[i], voice: voice, speed: speed)
+                serve.done(1)
+                if let s {
+                    cont.yield(QueuedPart(wav: s.wav, text: rest[i]))
+                    i += 1
+                    continue
+                }
+                // 这句合成失败:剩下的改系统声念完(有声可出优先,不再一句一句地试)
+                cont.yield(QueuedPart(wav: nil, text: rest[i...].joined()))
+                i += 1
+                break
+            }
+            if i < rest.count { serve.done(rest.count - i) }
+            cont.finish()
+        }
+        await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
+            let once = Once { started.resume() }
+            Task { await self.playLoop(gen: gen, stream: stream, speed: speed, started: once) }
+        }
+        return true
+    }
+
+    /// 播放工人:一次只放一句,放完删临时文件;被打断后剩下的只清理不出声
+    private func playLoop(gen: Int, stream: AsyncStream<QueuedPart>, speed: Double,
+                          started: Once) async {
+        defer { started.fire() }
+        for await part in stream {
+            guard gen == generation else {
+                if let w = part.wav { try? FileManager.default.removeItem(atPath: w) }
+                continue
+            }
+            // 回声过滤(App 比对最近 60 秒内念过的话)的时间窗跟真实开播时刻走:
+            // 长回话后半段开播晚,只记整段的那一条会漏掉
+            Self.recordRecentTTS(part.text)
+            await withCheckedContinuation { (exited: CheckedContinuation<Void, Never>) in
+                let done: @Sendable () -> Void = { exited.resume() }
+                if let w = part.wav {
+                    launch("/usr/bin/afplay", [w], onExit: done)
+                } else {
+                    speakSay(part.text, speed: speed, chinese: true, onExit: done)
+                }
+                started.fire()
+            }
+            if let w = part.wav { try? FileManager.default.removeItem(atPath: w) }
+        }
+    }
+
+    /// 进入语音对话(get_dialog_input)时养热常驻合成,第一句回话不再付约 6 秒的装模型。
+    /// 只在用户选了本地 Qwen、组件能常驻、模型已就位时;不阻塞调用方
+    static func prewarmForDialog() {
+        let serve = TTSServe.shared
+        if serve.isWarm {
+            serve.touch()                                // 还在对话里:推迟空闲回收
+            return
+        }
+        let cfg = loadConfig()
+        guard cfg["cn_engine"] as? String == "local", cfg["language"] as? String != "en",
+              let bin = VoiceComponent.resolvedBinary(), VoiceComponent.modelReady else { return }
+        let serves = VoiceComponent.serves(binary: bin)
+        if serves == false || (serves == nil && serve.serveOK == false) { return }
+        serve.prewarm(bin: bin, env: componentEnv())
+    }
+
+    /// 组件 1.1.0 及更早(没有常驻模式)的老路:整段一次性合成,合成完再放
+    private func speakQwenOnce(_ text: String, speed: Double, voice: String, bin: String) async {
         let myGen = generation
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("voxai-qwen-\(UUID().uuidString).wav")
-        var env = ProcessInfo.processInfo.environment
-        env["HF_HOME"] = VoiceComponent.hfCacheDir.path
-        if let ep = Self.loadConfig()["hf_endpoint"] as? String, !ep.isEmpty {
-            env["HF_ENDPOINT"] = ep
-        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
         p.arguments = ["--text", text, "--voice", voice,
                        "--speed", String(speed), "--out", tmp.path]
-        p.environment = env
+        p.environment = Self.componentEnv()
         p.standardOutput = Pipe()   // 合成日志不许污染 stdio 的 JSON-RPC 信道
         p.standardError = Pipe()
         do {
@@ -203,12 +355,8 @@ actor SpeechEngine {
                 try? FileManager.default.removeItem(at: tmp)
                 speakSay(text, speed: speed, chinese: true); return
             }
-            launch("/usr/bin/afplay", [tmp.path])
-            let proc = playProc
-            Task.detached {
-                proc?.waitUntilExit()
-                try? FileManager.default.removeItem(at: tmp)
-            }
+            launch("/usr/bin/afplay", [tmp.path],
+                   onExit: { try? FileManager.default.removeItem(at: tmp) })
         } catch {
             guard myGen == generation else { return }
             speakSay(text, speed: speed, chinese: true)
@@ -310,5 +458,19 @@ actor SpeechEngine {
         let json = (try? JSONSerialization.data(withJSONObject: visible, options: [.sortedKeys]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         return "Config updated: \(json)"
+    }
+}
+
+/// 只触发一次的回调(第一句开播 / 播放循环收尾,谁先到算谁)
+final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fn: (() -> Void)?
+    init(_ fn: @escaping () -> Void) { self.fn = fn }
+    func fire() {
+        lock.lock()
+        let f = fn
+        fn = nil
+        lock.unlock()
+        f?()
     }
 }

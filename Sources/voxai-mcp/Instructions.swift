@@ -102,6 +102,9 @@ and take nextIndex as your cursor (skip history), then poll every few
 seconds. Treat new segments as messages the user typed — merge segments
 arriving close together, ignore echoes of your own TTS, reply in chat
 AND speak() a short summary. Stop after ~10 min of silence and say so.
+When you stop — the user says goodbye or asks you to, or the silence
+timeout — call leave_dialog(): the app pauses the microphone if you do
+not come back within ~20 seconds. get_dialog_input() rejoins.
 
 ## Voice output
 speak(text) plays TTS out loud on the user's Mac; stop_speaking()

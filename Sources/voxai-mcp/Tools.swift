@@ -78,7 +78,7 @@ private extension [String: Value] {
     }
 }
 
-// ── 17 工具定义（描述逐条平移自直发版 server.py docstring）──
+// ── 18 工具定义（描述逐条平移自直发版 server.py docstring;leave_dialog 为 2.3 新增）──
 
 let allTools: [Tool] = [
     // ── 语音输出 ──
@@ -417,7 +417,7 @@ let allTools: [Tool] = [
         segments that echo your own just-spoken TTS (the microphone hears \
         speak() output). Reply in chat AND speak() a short spoken summary. \
         Tell the user when you stop watching; stop after ~10 minutes of \
-        silence.
+        silence. When you stop, call leave_dialog().
         """,
         inputSchema: schema([
             "after_index": int("Only return segments after this index (pass 0 on the first call)"),
@@ -437,6 +437,18 @@ let allTools: [Tool] = [
         inputSchema: schema([
             "text": str("Reply text shown as a chat bubble in the overlay"),
         ], required: ["text"])
+    ),
+    Tool(
+        name: "leave_dialog",
+        description: """
+        Leave the voice dialog. Call this when you stop watching the dialog \
+        overlay — the user says goodbye or asks you to stop, or ~10 minutes \
+        of silence. The overlay shows you as disconnected at once, and if you \
+        do not come back within ~20 seconds the app pauses the microphone, \
+        so the room is not transcribed with no one listening (needs VoxAI \
+        2.4+). Calling get_dialog_input() again rejoins.
+        """,
+        inputSchema: schema()
     ),
 ]
 
@@ -574,11 +586,16 @@ func dispatchTool(name: String, arguments: [String: Value]) async -> CallTool.Re
         return toolText(Meetings.stopListening())
 
     case "get_dialog_input":
+        // 进入 / 停在语音对话里:养热本地 Qwen 的常驻合成(只在用户选了本地声线时;不阻塞)
+        SpeechEngine.prewarmForDialog()
         return toolJSON(Meetings.getDialogInput(
             afterIndex: arguments.integer("after_index")))
 
     case "post_dialog_reply":
         return toolText(Meetings.postDialogReply(text: arguments.string("text")))
+
+    case "leave_dialog":
+        return toolText(Meetings.leaveDialog())
 
     default:
         return toolText("Unknown tool: \(name)", isError: true)

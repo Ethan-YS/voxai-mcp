@@ -55,6 +55,40 @@ enum VoiceComponent {
 
     static var isInstalled: Bool { resolvedBinary() != nil }
 
+    // ── 组件版本(2.3)────────────────────────────────────
+    // 组件从 1.2.0 起有常驻模式 --serve(模型只装一次);1.1.0 及更早没有,按句切开反而每句重装模型,照旧整段。
+    // 版本读 .app 的 Info.plist(CFBundleShortVersionString),与直发版 server_v2._component_version 同口径。
+
+    static let serveSince = [1, 2, 0]
+
+    /// 组件 .app 的版本号;可执行文件不在 .app 里(调试用的裸文件)或读不到 → nil
+    static func version(ofBinary bin: String) -> [Int]? {
+        let macos = URL(fileURLWithPath: bin).deletingLastPathComponent()
+        let contents = macos.deletingLastPathComponent()
+        guard macos.lastPathComponent == "MacOS", contents.lastPathComponent == "Contents",
+              contents.deletingLastPathComponent().pathExtension == "app",
+              let data = try? Data(contentsOf: contents.appendingPathComponent("Info.plist")),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil)
+                as? [String: Any],
+              let v = plist["CFBundleShortVersionString"] as? String
+        else { return nil }
+        var nums: [Int] = []
+        var cur = ""
+        for ch in v + " " {
+            if ch.isASCII, ch.isNumber { cur.append(ch); continue }
+            if !cur.isEmpty, let n = Int(cur) { nums.append(n) }
+            cur = ""
+            if nums.count == 3 { break }
+        }
+        return nums.isEmpty ? nil : nums
+    }
+
+    /// 能常驻合成吗:按版本判断;版本读不到 → nil(不知道,由调用方看上次起常驻成没成)
+    static func serves(binary bin: String) -> Bool? {
+        guard let v = version(ofBinary: bin) else { return nil }
+        return !v.lexicographicallyPrecedes(serveSince)
+    }
+
     // ── 清单 ──────────────────────────────────────────────
 
     struct Manifest {
@@ -194,8 +228,10 @@ enum VoiceComponent {
     /// 模型是否已就位（缓存里有像样体积的权重）。list_voices 用它如实报告，
     /// 免得用户以为装完组件就能立刻听到 Qwen。
     static var modelReady: Bool {
+        // 先解析符号链接:缓存目录本身是链接(挪到别的盘)时,枚举器不会跟进去,会误判成没下
         guard let e = FileManager.default.enumerator(
-            at: hfCacheDir, includingPropertiesForKeys: [.fileSizeKey]) else { return false }
+            at: hfCacheDir.resolvingSymlinksInPath(),
+            includingPropertiesForKeys: [.fileSizeKey]) else { return false }
         var total: Int64 = 0
         for case let u as URL in e {
             // .incomplete 是 HF 的半成品分块，不算数
