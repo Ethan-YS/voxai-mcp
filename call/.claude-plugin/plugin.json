@@ -1,0 +1,7 @@
+{
+  "name": "voxai-call",
+  "version": "0.1.0",
+  "description": "Let Claude call your iPhone when it is done or needs you. End-to-end encrypted, no subscription. Needs the VoxAI app for iPhone (paid).",
+  "author": { "name": "VoxAI" },
+  "homepage": "https://voxai.ethanflow.com"
+}

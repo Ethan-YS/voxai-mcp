@@ -1,0 +1,11 @@
+{
+  "name": "voxai-call",
+  "version": "0.1.0",
+  "description": "Let your AI agent call your iPhone. MCP server for VoxAI.",
+  "type": "module",
+  "bin": { "voxai-call": "bin/voxai-call.mjs" },
+  "files": ["bin", "src", "skills", ".claude-plugin", ".mcp.json"],
+  "engines": { "node": ">=18" },
+  "license": "SEE LICENSE IN LICENSE",
+  "private": true
+}

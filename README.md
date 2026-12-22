@@ -4,6 +4,10 @@ Companion MCP server for [VoxAI](https://apps.apple.com/app/id6766570591) — it
 
 Everything stays on your machine. The server talks to the VoxAI app through its local container; no audio and no transcript ever leaves your Mac through this server.
 
+## VoxAI Call (iPhone): let your AI call you
+
+The [`call/`](call/) folder holds a separate, cross-platform connector (Node 18+, macOS, Linux, Windows) that lets your coding agent ring your iPhone when it is done or needs you, end-to-end encrypted. It works with [VoxAI for iPhone](https://apps.apple.com/app/id6826491548) and does not need the Mac app. Setup: https://voxai.ethanflow.com/call
+
 ## Install
 
 One command, no sudo — it's a notarized universal binary:

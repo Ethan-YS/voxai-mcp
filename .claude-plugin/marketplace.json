@@ -1,0 +1,11 @@
+{
+  "name": "voxai",
+  "owner": { "name": "VoxAI" },
+  "plugins": [
+    {
+      "name": "voxai-call",
+      "source": "./call",
+      "description": "Let your AI agent call your iPhone when it is done or needs you. End-to-end encrypted. Needs the VoxAI app for iPhone."
+    }
+  ]
+}
